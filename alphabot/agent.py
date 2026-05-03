@@ -16,6 +16,7 @@ from common.config import (
 )
 from common.models import AlphaBotTaskPayload, PortfolioState
 from common.utils.agent_utils import parse_and_validate_input
+from common.utils.decision_tracer import DecisionTracer, get_tracer
 from common.utils.indicators import calculate_sma
 
 from .a2a_risk_tool import A2ARiskCheckTool
@@ -324,6 +325,29 @@ class AlphaBotAgent(BaseAgent):
             turn_complete=True,
         )
 
+    def _log_and_end_span(
+        self,
+        tracer: DecisionTracer,
+        trace_id: Optional[str],
+        step: str,
+        day: Optional[int],
+        message: str,
+        data: Optional[dict] = None,
+    ) -> None:
+        """Helper to log a message and end the current span if tracing is active.
+
+        This ensures consistent handling of early returns across all code paths.
+        """
+        if trace_id:
+            tracer.log(
+                "info",
+                message,
+                step=step,
+                day=day,
+                data=data or {},
+            )
+            tracer.end_span()
+
     async def _run_async_impl(
         self,
         ctx: InvocationContext,
@@ -338,6 +362,15 @@ class AlphaBotAgent(BaseAgent):
         logger.info(
             f"[{self.name} ({invocation_id_short})] Initial 'should_be_long' from session state: {current_should_be_long}",
         )
+
+        tracer: DecisionTracer = get_tracer()
+        trace_id: Optional[str] = None
+        day: Optional[int] = None
+        sma_short: Optional[float] = None
+        sma_long: Optional[float] = None
+        prev_sma_short: Optional[float] = None
+        prev_sma_long: Optional[float] = None
+        signal: Optional[str] = None
 
         validated_input = parse_and_validate_input(ctx, AlphaBotTaskPayload, self.name)
         if validated_input is None:
@@ -366,10 +399,32 @@ class AlphaBotAgent(BaseAgent):
         short_sma_period = validated_input.short_sma_period
         long_sma_period = validated_input.long_sma_period
         trade_quantity = validated_input.trade_quantity
+        day = validated_input.day
+        trace_id = validated_input.trace_id
+        parent_span_id = validated_input.parent_span_id
+
+        if trace_id:
+            tracer.start_session(trace_id=trace_id, service="AlphaBot")
+            tracer.start_span(
+                step="alphabot_decision",
+                day=day,
+                parent_span_id=parent_span_id,
+                data={
+                    "current_price": current_price,
+                    "portfolio_cash": portfolio_state.cash,
+                    "portfolio_shares": portfolio_state.shares,
+                    "short_sma_period": short_sma_period,
+                    "long_sma_period": long_sma_period,
+                    "trade_quantity": trade_quantity,
+                },
+            )
+
         risk_params_for_tool = {
             "riskguard_url": validated_input.riskguard_url,
             "max_pos_size": validated_input.max_pos_size,
             "max_concentration": validated_input.max_concentration,
+            "trace_id": trace_id,
+            "parent_span_id": tracer.get_current_span_id() if trace_id else None,
         }
 
         if not historical_prices or current_price is None:
@@ -387,10 +442,30 @@ class AlphaBotAgent(BaseAgent):
                 ),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: Insufficient market data",
+                data={"reason": "insufficient_market_data"},
+            )
             logger.info(
                 f"[{self.name} ({invocation_id_short})] >>> Invocation END (Insufficient Market Data) <<<",
             )
             return
+
+        tracer.log(
+            "info",
+            "Calculating SMA indicators",
+            step="sma_calculation",
+            day=day,
+            data={
+                "short_period": short_sma_period,
+                "long_period": long_sma_period,
+                "historical_prices_count": len(historical_prices),
+            },
+        ) if trace_id else None
 
         sma_short, sma_long, prev_sma_short, prev_sma_long = self._calculate_indicators(
             historical_prices,
@@ -398,6 +473,7 @@ class AlphaBotAgent(BaseAgent):
             long_sma_period,
             ctx.invocation_id,
         )
+
         if sma_short is None or sma_long is None:
             logger.info(
                 f"[{self.name} ({invocation_id_short})] Not enough history for current SMAs. Yielding event.",
@@ -409,10 +485,48 @@ class AlphaBotAgent(BaseAgent):
                 ),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: Not enough history for SMAs",
+                data={
+                    "reason": "insufficient_history_for_sma",
+                    "sma_short": sma_short,
+                    "sma_long": sma_long,
+                },
+            )
             logger.info(
                 f"[{self.name} ({invocation_id_short})] >>> Invocation END (Not enough history for SMAs) <<<",
             )
             return
+
+        tracer.log(
+            "info",
+            "SMA calculation complete",
+            step="sma_calculation",
+            day=day,
+            data={
+                "sma_short": sma_short,
+                "sma_long": sma_long,
+                "prev_sma_short": prev_sma_short,
+                "prev_sma_long": prev_sma_long,
+            },
+        ) if trace_id else None
+
+        tracer.log(
+            "info",
+            "Generating trading signal",
+            step="signal_generation",
+            day=day,
+            data={
+                "sma_short": sma_short,
+                "sma_long": sma_long,
+                "prev_sma_short": prev_sma_short,
+                "prev_sma_long": prev_sma_long,
+            },
+        ) if trace_id else None
 
         signal = self._generate_signal(
             sma_short,
@@ -438,6 +552,19 @@ class AlphaBotAgent(BaseAgent):
                 actions=EventActions(state_delta={"should_be_long": False}),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: State correction applied",
+                data={
+                    "reason": "state_correction",
+                    "signal": signal,
+                    "should_be_long": current_should_be_long,
+                    "shares_held": portfolio_state.shares,
+                },
+            )
             logger.info(
                 f"[{self.name} ({invocation_id_short})] >>> Invocation END (State Corrected) <<<",
             )
@@ -460,10 +587,51 @@ class AlphaBotAgent(BaseAgent):
                 ),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: No signal generated",
+                data={
+                    "reason": "no_signal",
+                    "reason_detail": reason_no_signal,
+                    "sma_short": sma_short,
+                    "sma_long": sma_long,
+                    "prev_sma_short": prev_sma_short,
+                    "prev_sma_long": prev_sma_long,
+                },
+            )
             logger.info(
                 f"[{self.name} ({invocation_id_short})] >>> Invocation END (No Signal) <<<",
             )
             return
+
+        tracer.log(
+            "info",
+            f"Signal generated: {signal}",
+            step="signal_generation",
+            day=day,
+            data={
+                "signal": signal,
+                "sma_short": sma_short,
+                "sma_long": sma_long,
+                "prev_sma_short": prev_sma_short,
+                "prev_sma_long": prev_sma_long,
+            },
+        ) if trace_id else None
+
+        tracer.log(
+            "info",
+            "Determining trade proposal",
+            step="trade_proposal",
+            day=day,
+            data={
+                "signal": signal,
+                "should_be_long": current_should_be_long,
+                "last_rejected_trade": last_rejected_trade,
+            },
+        ) if trace_id else None
 
         trade_proposal = self._determine_trade_proposal(
             signal=signal,
@@ -487,7 +655,31 @@ class AlphaBotAgent(BaseAgent):
                 ),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: No trade proposal",
+                data={
+                    "reason": "no_trade_proposal",
+                    "reason_detail": reason_no_trade,
+                    "signal": signal,
+                    "should_be_long": current_should_be_long,
+                    "last_rejected_trade": last_rejected_trade,
+                },
+            )
             return
+
+        tracer.log(
+            "info",
+            f"Trade proposal generated: {trade_proposal}",
+            step="trade_proposal",
+            day=day,
+            data={
+                "trade_proposal": trade_proposal,
+            },
+        ) if trace_id else None
 
         logger.info(
             f"[{self.name} ({invocation_id_short})] Trade proposal generated: {trade_proposal}. Yielding informational event before risk check.",
@@ -502,6 +694,19 @@ class AlphaBotAgent(BaseAgent):
                 ],
             ),
         )
+
+        tracer.log(
+            "info",
+            "Performing risk check via RiskGuard",
+            step="risk_check",
+            day=day,
+            data={
+                "trade_proposal": trade_proposal,
+                "riskguard_url": validated_input.riskguard_url,
+                "max_pos_size": validated_input.max_pos_size,
+                "max_concentration": validated_input.max_concentration,
+            },
+        ) if trace_id else None
 
         risk_result = None
         try:
@@ -523,6 +728,18 @@ class AlphaBotAgent(BaseAgent):
                 ),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: Risk check error",
+                data={
+                    "reason": "risk_check_error",
+                    "error": str(e),
+                    "trade_proposal": trade_proposal,
+                },
+            )
             logger.info(
                 f"[{self.name} ({invocation_id_short})] >>> Invocation END (Risk Check Error) <<<",
             )
@@ -543,10 +760,33 @@ class AlphaBotAgent(BaseAgent):
                 ),
                 turn_complete=True,
             )
+            self._log_and_end_span(
+                tracer=tracer,
+                trace_id=trace_id,
+                step="alphabot_decision",
+                day=day,
+                message="Decision ended: No risk response",
+                data={
+                    "reason": "no_risk_response",
+                    "trade_proposal": trade_proposal,
+                },
+            )
             logger.info(
                 f"[{self.name} ({invocation_id_short})] >>> Invocation END (Null Risk Result) <<<",
             )
             return
+
+        tracer.log(
+            "info",
+            f"Risk check result: {'APPROVED' if risk_result.get('approved') else 'REJECTED'}",
+            step="risk_check",
+            day=day,
+            data={
+                "approved": risk_result.get("approved"),
+                "reason": risk_result.get("reason"),
+                "trade_proposal": trade_proposal,
+            },
+        ) if trace_id else None
 
         final_event = self._process_risk_result(
             risk_result,
@@ -557,7 +797,38 @@ class AlphaBotAgent(BaseAgent):
         logger.info(
             f"[{self.name} ({invocation_id_short})] Yielding final event: {final_event.content.parts[0].text if final_event.content and final_event.content.parts else 'No Content'}, StateDelta: {final_event.actions.state_delta if final_event.actions else 'No Actions'}",
         )
+
+        if trace_id:
+            tracer.log(
+                "info",
+                "Final decision made",
+                step="final_decision",
+                day=day,
+                data={
+                    "risk_approved": risk_result.get("approved"),
+                    "risk_reason": risk_result.get("reason"),
+                    "trade_action": signal,
+                    "trade_proposal": trade_proposal,
+                    "sma_short": sma_short,
+                    "sma_long": sma_long,
+                },
+            )
+
         yield final_event
+
+        self._log_and_end_span(
+            tracer=tracer,
+            trace_id=trace_id,
+            step="alphabot_decision",
+            day=day,
+            message="Decision cycle completed",
+            data={
+                "result": "completed",
+                "risk_approved": risk_result.get("approved"),
+                "trade_action": signal,
+            },
+        )
+
         logger.info(
             f"[{self.name} ({invocation_id_short})] >>> Invocation END (Processed) <<<",
         )
