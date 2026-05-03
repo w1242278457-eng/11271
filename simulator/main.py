@@ -504,6 +504,36 @@ async def _call_alphabot_a2a(
     return outcome
 
 
+def _end_trace_session(
+    tracer: DecisionTracer,
+    error_msg: Optional[str] = None,
+    current_day: Optional[int] = None,
+    portfolio: Optional[Any] = None,
+) -> None:
+    """Helper to properly end the trace session with consistent formatting.
+
+    This ensures all exit paths properly clean up the trace context.
+    """
+    try:
+        end_data = {}
+        if error_msg:
+            end_data["error"] = error_msg
+            end_data["status"] = "failed"
+        else:
+            end_data["status"] = "completed"
+
+        if portfolio:
+            end_data["portfolio"] = {
+                "cash": portfolio.cash,
+                "shares": portfolio.shares,
+                "total_value": portfolio.total_value,
+            }
+
+        tracer.end_session(data=end_data)
+    except Exception:
+        pass
+
+
 async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
     """Run the trading simulation and collects results. Returns dict with results or error."""
     logger.info(f"--- Starting Simulation with params: {params} ---")
@@ -524,6 +554,12 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
     rejected_buy_days, rejected_buy_prices = [], []
     approved_sell_days, approved_sell_prices = [], []
     rejected_sell_days, rejected_sell_prices = [], []
+
+    tracer: Optional[DecisionTracer] = None
+    a2a_session_id: Optional[str] = None
+    portfolio: Optional[PortfolioState] = None
+    total_days: int = 0
+    current_day: int = 0
 
     try:
         sim_logger.info("Initializing simulation components...")
@@ -566,6 +602,7 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                         "short_sma": params["alphabot_short_sma"],
                         "long_sma": params["alphabot_long_sma"],
                         "trade_qty": params["alphabot_trade_qty"],
+                        "alphabot_url": alphabot_url,
                     },
                 },
             )
@@ -578,6 +615,7 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
             sim_logger.info(f"Starting simulation loop for {total_days} days...")
 
             for day in range(1, total_days + 1):
+                current_day = day
                 sim_logger.info(f"===== Day {day} =====")
                 tracer.start_span(step="daily_cycle", day=day)
                 current_price = market_sim.next_price()
@@ -594,6 +632,21 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
 
                 portfolio.update_valuation(current_price)
                 sim_logger.info(f"Portfolio (Start Day {day}): {portfolio}")
+
+                tracer.log(
+                    "info",
+                    f"Market and portfolio state for Day {day}",
+                    step="market_update",
+                    day=day,
+                    data={
+                        "current_price": current_price,
+                        "sma_short": sma_short,
+                        "sma_long": sma_long,
+                        "portfolio_cash": portfolio.cash,
+                        "portfolio_shares": portfolio.shares,
+                        "portfolio_total_value": portfolio.total_value,
+                    },
+                )
 
                 daily_results.append(
                     {
@@ -638,6 +691,16 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                 if a2a_error:
                     signal_log_entry["log"] += f" | A2A ERROR: {a2a_error}"
                     sim_logger.error(f"A2A Error on day {day}: {a2a_error}")
+                    tracer.log(
+                        "error",
+                        f"AlphaBot call failed: {a2a_error}",
+                        step="call_alphabot",
+                        day=day,
+                        data={
+                            "error": a2a_error,
+                            "day": day,
+                        },
+                    )
                 elif trade_details:
                     qty = trade_details.get("quantity")
                     price = trade_details.get("price")
@@ -648,6 +711,21 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                     )
                     signal_log_entry["log"] += (
                         f" | {action} {qty} {ticker} @ {format_currency(price)} | {status}: {reason_from_outcome}"
+                    )
+
+                    tracer.log(
+                        "info",
+                        f"Trade {status}: {action} {qty} @ {price}",
+                        step="trade_outcome",
+                        day=day,
+                        data={
+                            "action": action,
+                            "quantity": qty,
+                            "price": price,
+                            "status": status,
+                            "reason": reason_from_outcome,
+                            "trade_proposal": trade_details,
+                        },
                     )
 
                     if action == "BUY":
@@ -696,11 +774,36 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                                         f"Portfolio (Post-Trade Day {day}): {portfolio}",
                                     )
                                     signal_log_entry["log"] += " | Executed."
+                                    tracer.log(
+                                        "info",
+                                        f"Trade executed successfully",
+                                        step="trade_execution",
+                                        day=day,
+                                        data={
+                                            "action": action,
+                                            "quantity": qty,
+                                            "price": price,
+                                            "new_cash": portfolio.cash,
+                                            "new_shares": portfolio.shares,
+                                        },
+                                    )
                                 else:
                                     sim_logger.warning(
                                         "--- Trade Execution FAILED (Insufficient funds/shares?) ---",
                                     )
                                     signal_log_entry["log"] += " | Execution FAILED."
+                                    tracer.log(
+                                        "warning",
+                                        "Trade execution failed",
+                                        step="trade_execution",
+                                        day=day,
+                                        data={
+                                            "action": action,
+                                            "quantity": qty,
+                                            "price": price,
+                                            "reason": "insufficient_funds_or_shares",
+                                        },
+                                    )
                             else:
                                 sim_logger.error(
                                     f"--- Trade Execution SKIPPED - Unknown action '{exec_action}' ---",
@@ -730,12 +833,37 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                         f" | No trade proposed by AlphaBot. Reason: {reason_text or 'N/A'}"
                     )
                     sim_logger.info(f"Portfolio (No Trade Day {day}): {portfolio}")
+                    tracer.log(
+                        "info",
+                        "No trade proposed",
+                        step="trade_outcome",
+                        day=day,
+                        data={
+                            "reason": reason_text or "no_trade_proposed",
+                            "sma_short": sma_short,
+                            "sma_long": sma_long,
+                        },
+                    )
 
                 signals.append(signal_log_entry)
                 tracer.end_span()
 
+            tracer.log(
+                "info",
+                "Simulation loop completed",
+                step="session_end",
+                day=total_days,
+                data={
+                    "total_days": total_days,
+                    "final_cash": portfolio.cash,
+                    "final_shares": portfolio.shares,
+                    "final_total_value": portfolio.total_value,
+                },
+            )
             tracer.end_session(
                 data={
+                    "status": "completed",
+                    "total_days": total_days,
                     "final_portfolio": {
                         "cash": portfolio.cash,
                         "shares": portfolio.shares,
@@ -792,6 +920,8 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
         error_msg = f"Connection Error: {ce}. Ensure AlphaBot A2A server is running and accessible."
         logger.error(error_msg)
         sim_logger.error(error_msg)
+        if tracer:
+            _end_trace_session(tracer, error_msg=error_msg, current_day=current_day, portfolio=portfolio)
         return {
             "success": False,
             "error": error_msg,
@@ -801,6 +931,8 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
         error_msg = f"A2A Client Error: {a2a_err}. Check the AlphaBot server logs for more details."
         logger.error(error_msg, exc_info=True)
         sim_logger.error(error_msg, exc_info=True)
+        if tracer:
+            _end_trace_session(tracer, error_msg=error_msg, current_day=current_day, portfolio=portfolio)
         return {
             "success": False,
             "error": error_msg,
@@ -810,6 +942,8 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
         error_msg = f"Unexpected Simulation Error: {e}"
         logger.error(error_msg, exc_info=True)
         sim_logger.error(error_msg, exc_info=True)
+        if tracer:
+            _end_trace_session(tracer, error_msg=error_msg, current_day=current_day, portfolio=portfolio)
         return {
             "success": False,
             "error": error_msg,
