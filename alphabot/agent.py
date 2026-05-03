@@ -16,6 +16,7 @@ from common.config import (
 )
 from common.models import AlphaBotTaskPayload, PortfolioState
 from common.utils.agent_utils import parse_and_validate_input
+from common.utils.decision_tracer import DecisionTracer, get_tracer
 from common.utils.indicators import calculate_sma
 
 from .a2a_risk_tool import A2ARiskCheckTool
@@ -366,10 +367,33 @@ class AlphaBotAgent(BaseAgent):
         short_sma_period = validated_input.short_sma_period
         long_sma_period = validated_input.long_sma_period
         trade_quantity = validated_input.trade_quantity
+        day = validated_input.day
+
+        tracer = get_tracer()
+        trace_id = validated_input.trace_id
+        parent_span_id = validated_input.parent_span_id
+
+        if trace_id:
+            tracer.start_session(trace_id=trace_id, service="AlphaBot")
+            tracer.start_span(
+                step="alphabot_decision",
+                day=day,
+                parent_span_id=parent_span_id,
+                data={
+                    "current_price": current_price,
+                    "portfolio_cash": portfolio_state.cash,
+                    "portfolio_shares": portfolio_state.shares,
+                    "short_sma_period": short_sma_period,
+                    "long_sma_period": long_sma_period,
+                    "trade_quantity": trade_quantity,
+                },
+            )
+
         risk_params_for_tool = {
             "riskguard_url": validated_input.riskguard_url,
             "max_pos_size": validated_input.max_pos_size,
             "max_concentration": validated_input.max_concentration,
+            "trace_id": trace_id,
         }
 
         if not historical_prices or current_price is None:
@@ -557,7 +581,26 @@ class AlphaBotAgent(BaseAgent):
         logger.info(
             f"[{self.name} ({invocation_id_short})] Yielding final event: {final_event.content.parts[0].text if final_event.content and final_event.content.parts else 'No Content'}, StateDelta: {final_event.actions.state_delta if final_event.actions else 'No Actions'}",
         )
+
+        if trace_id:
+            tracer.log(
+                "info",
+                "Final decision made",
+                step="final_decision",
+                day=day,
+                data={
+                    "risk_approved": risk_result.get("approved"),
+                    "risk_reason": risk_result.get("reason"),
+                    "trade_action": signal,
+                    "trade_proposal": trade_proposal,
+                },
+            )
+
         yield final_event
+
+        if trace_id:
+            tracer.end_span()
+
         logger.info(
             f"[{self.name} ({invocation_id_short})] >>> Invocation END (Processed) <<<",
         )

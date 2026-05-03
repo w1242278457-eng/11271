@@ -39,12 +39,25 @@ class PortfolioState(BaseModel):
 
 
 class RiskCheckPayload(BaseModel):
-    """Payload sent TO RiskGuard for a risk assessment."""
+    """Payload sent TO RiskGuard for a risk assessment.
+
+    NOTE: trace_id and parent_span_id are OPTIONAL fields for decision tracing.
+    They do NOT break existing API compatibility - they default to None.
+    These fields help correlate decision steps across services for observability.
+    """
 
     trade_proposal: TradeProposal
     portfolio_state: PortfolioState
     max_pos_size: float = Field(default=DEFAULT_RISKGUARD_MAX_POS_SIZE)
     max_concentration: float = Field(default=DEFAULT_RISKGUARD_MAX_CONCENTRATION)
+    trace_id: Optional[str] = Field(
+        default=None,
+        description="Optional trace ID for correlating decisions across services (for observability)",
+    )
+    parent_span_id: Optional[str] = Field(
+        default=None,
+        description="Optional parent span ID for building call chains (for observability)",
+    )
 
 
 class RiskCheckResult(BaseModel):
@@ -61,6 +74,10 @@ class AlphaBotTaskPayload(BaseModel):
     """A unified payload representing a single task for the AlphaBot agent.
 
     This is sent FROM the Simulator TO AlphaBot.
+
+    NOTE: trace_id and parent_span_id are OPTIONAL fields for decision tracing.
+    They do NOT break existing API compatibility - they default to None.
+    These fields help correlate decision steps across services for observability.
     """
 
     historical_prices: List[float]
@@ -77,6 +94,16 @@ class AlphaBotTaskPayload(BaseModel):
     riskguard_url: str = Field(default=DEFAULT_RISKGUARD_URL)
     max_pos_size: float = Field(default=DEFAULT_RISKGUARD_MAX_POS_SIZE)
     max_concentration: float = Field(default=DEFAULT_RISKGUARD_MAX_CONCENTRATION)
+
+    # Optional tracing fields (for decision observability, does NOT break API)
+    trace_id: Optional[str] = Field(
+        default=None,
+        description="Optional trace ID for correlating decisions across the entire simulation",
+    )
+    parent_span_id: Optional[str] = Field(
+        default=None,
+        description="Optional parent span ID for building call chains across services",
+    )
 
 
 class TradeStatus(str, Enum):

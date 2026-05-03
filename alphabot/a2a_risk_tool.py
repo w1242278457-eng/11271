@@ -179,10 +179,11 @@ class A2ARiskCheckTool(BaseTool):
             "max_concentration",
             DEFAULT_RISKGUARD_MAX_CONCENTRATION,
         )
+        trace_id = risk_params_from_args.get("trace_id")
 
         logger.debug(
             f"[{self.name} Tool ({invocation_id_short})] Using Risk Params: url={risk_guard_target_url}, "
-            f"max_pos_size={max_pos_size}, max_concentration={max_concentration}",
+            f"max_pos_size={max_pos_size}, max_concentration={max_concentration}, trace_id={trace_id}",
         )
 
         final_result_dict = {
@@ -224,6 +225,7 @@ class A2ARiskCheckTool(BaseTool):
             portfolio_state=portfolio_state_model,
             max_pos_size=max_pos_size,
             max_concentration=max_concentration,
+            trace_id=trace_id,
         )
 
         # Corrected approach based on SDK source

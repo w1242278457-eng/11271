@@ -55,6 +55,7 @@ from common.models import (
 from common.models import (
     PortfolioState as CommonPortfolioState,
 )
+from common.utils.decision_tracer import DecisionTracer, get_tracer, trace_span
 from common.utils.indicators import calculate_sma
 
 from .market import MarketDataSimulator
@@ -339,6 +340,7 @@ async def _call_alphabot_a2a(
     portfolio: PortfolioState,
     params: Dict[str, Any],
     sim_logger: logging.Logger,
+    tracer: Optional[DecisionTracer] = None,
 ) -> Dict[str, Any]:
     """Prepare and send a message to the AlphaBot A2A server for a given simulation day.
 
@@ -352,11 +354,28 @@ async def _call_alphabot_a2a(
         portfolio: The current PortfolioState object.
         params: Dictionary containing simulation and agent parameters.
         sim_logger: Logger instance for simulation logic.
+        tracer: Optional DecisionTracer instance for decision observability.
 
     Returns:
         A dictionary containing the outcome.
 
     """
+    trace_id = tracer.get_trace_id() if tracer else None
+    parent_span_id = tracer.get_current_span_id() if tracer else None
+
+    if tracer:
+        tracer.log(
+            "info",
+            f"Calling AlphaBot for Day {day}",
+            step="call_alphabot",
+            day=day,
+            data={
+                "current_price": current_price,
+                "portfolio_cash": portfolio.cash,
+                "portfolio_shares": portfolio.shares,
+            },
+        )
+
     # 1. Create a single, unified payload object.
     payload = AlphaBotTaskPayload(
         historical_prices=historical_prices,
@@ -373,6 +392,8 @@ async def _call_alphabot_a2a(
         riskguard_url=params["riskguard_url"],
         max_pos_size=params["riskguard_max_pos_size"],
         max_concentration=params["riskguard_max_concentration"] / 100.0,
+        trace_id=trace_id,
+        parent_span_id=parent_span_id,
     )
 
     # 2. Use the new helper to create the A2A Request
@@ -465,6 +486,21 @@ async def _call_alphabot_a2a(
     except Exception as e:
         sim_logger.error(f"General A2A Client/Processing Error: {e}", exc_info=True)
         outcome["error"] = f"A2A Processing Error: {e}"
+
+    if tracer:
+        tracer.log(
+            "info",
+            f"Received AlphaBot response for Day {day}",
+            step="call_alphabot",
+            day=day,
+            data={
+                "approved_trade": outcome.get("approved_trade"),
+                "rejected_trade": outcome.get("rejected_trade"),
+                "reason": outcome.get("reason"),
+                "error": outcome.get("error"),
+            },
+        )
+
     return outcome
 
 
@@ -515,6 +551,25 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
             a2a_session_id = f"sim-session-{uuid.uuid4().hex[:8]}"
             sim_logger.info(f"Using A2A Session ID (contextId): {a2a_session_id}")
 
+            tracer = get_tracer()
+            tracer.start_session(trace_id=a2a_session_id, service="Simulator")
+            tracer.log(
+                "info",
+                "Simulation session started",
+                step="session_init",
+                day=0,
+                data={
+                    "params": {
+                        "sim_days": params["sim_days"],
+                        "initial_cash": params["sim_initial_cash"],
+                        "initial_price": params["sim_initial_price"],
+                        "short_sma": params["alphabot_short_sma"],
+                        "long_sma": params["alphabot_long_sma"],
+                        "trade_qty": params["alphabot_trade_qty"],
+                    },
+                },
+            )
+
             initial_portfolio_str = f"Initial Portfolio: {portfolio}"
             sim_logger.info(initial_portfolio_str)
             signals.append({"day": 0, "log": initial_portfolio_str})
@@ -524,6 +579,7 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
 
             for day in range(1, total_days + 1):
                 sim_logger.info(f"===== Day {day} =====")
+                tracer.start_span(step="daily_cycle", day=day)
                 current_price = market_sim.next_price()
                 historical_prices = market_sim.get_historical_prices()
                 sim_logger.info(
@@ -562,6 +618,7 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                     portfolio=portfolio,
                     params=params,
                     sim_logger=sim_logger,
+                    tracer=tracer,
                 )
 
                 approved_trade = a2a_outcome["approved_trade"]
@@ -675,6 +732,17 @@ async def run_simulation_async(params: Dict[str, Any]) -> Dict[str, Any]:
                     sim_logger.info(f"Portfolio (No Trade Day {day}): {portfolio}")
 
                 signals.append(signal_log_entry)
+                tracer.end_span()
+
+            tracer.end_session(
+                data={
+                    "final_portfolio": {
+                        "cash": portfolio.cash,
+                        "shares": portfolio.shares,
+                        "total_value": portfolio.total_value,
+                    },
+                },
+            )
         # End of httpx.AsyncClient context manager
 
         sim_logger.info("--- Simulation End ---")
